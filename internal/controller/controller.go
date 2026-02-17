@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
+	"fmt"
 	"log"
 	"math/big"
 	"time"
@@ -159,7 +160,19 @@ func (c *Controller) readCaSecret(namespace string, issuer string) (*corev1.Secr
 }
 
 func (c *Controller) sign(request *v2alpha1.CertificateRequest) error {
-	caCert, caKey, err := c.getCACertAndKey(request)
+	var intermediate bool
+	var issuer = request.Spec.Issuer
+	if len(request.Spec.Issuer) == 0 {
+		intermediate = true
+	}
+	rootCaCert, _, err := c.getCACertAndKey(request.Namespace, "default-ca")
+	if err != nil {
+		return err
+	}
+	if intermediate {
+		issuer = "default-ca"
+	}
+	caCert, caKey, err := c.getCACertAndKey(request.Namespace, issuer)
 	if err != nil {
 		return err
 	}
@@ -176,18 +189,25 @@ func (c *Controller) sign(request *v2alpha1.CertificateRequest) error {
 		return err
 	}
 	cert := x509.Certificate{
-		Signature:          csr.Signature,
-		SignatureAlgorithm: csr.SignatureAlgorithm,
+		Signature:          caCert.Signature,
+		SignatureAlgorithm: caCert.SignatureAlgorithm,
 		PublicKeyAlgorithm: csr.PublicKeyAlgorithm,
 		PublicKey:          csr.PublicKey,
 		SerialNumber:       big.NewInt(2),
-		Issuer:             caCert.Subject,
 		Subject:            csr.Subject,
+		Issuer:             caCert.Subject,
 		DNSNames:           csr.DNSNames,
 		NotBefore:          time.Now(),
 		NotAfter:           time.Now().Add(24 * time.Hour * 365 * 5),
 		Extensions:         csr.Extensions,
 		ExtraExtensions:    csr.ExtraExtensions,
+	}
+	if !intermediate {
+		cert.Issuer = caCert.Subject
+	} else {
+		cert.IsCA = true
+		cert.BasicConstraintsValid = true
+		cert.KeyUsage |= x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature
 	}
 	signedCertDerBytes, err := x509.CreateCertificate(rand.Reader, &cert, caCert, csr.PublicKey, caKey)
 	if err != nil {
@@ -196,6 +216,10 @@ func (c *Controller) sign(request *v2alpha1.CertificateRequest) error {
 	// encode as pem/base64 and save to certificaterequest.status
 	signedCertBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: signedCertDerBytes})
 	caCertBytes := pem.EncodeToMemory(pemBlockForCert(caCert))
+	if !intermediate {
+		// TODO: ideally we should build a chain, but this sample only handles a single intermediate CA
+		caCertBytes = append(caCertBytes, pem.EncodeToMemory(pemBlockForCert(rootCaCert))...)
+	}
 	request.Status.Certificate = base64.StdEncoding.EncodeToString(signedCertBytes)
 	request.Status.CaCertificate = base64.StdEncoding.EncodeToString(caCertBytes)
 	request.SetReady(nil)
@@ -208,16 +232,24 @@ func (c *Controller) sign(request *v2alpha1.CertificateRequest) error {
 	return nil
 }
 
-func (c *Controller) getCACertAndKey(request *v2alpha1.CertificateRequest) (*x509.Certificate, *rsa.PrivateKey, error) {
-	caSecret, err := c.readCaSecret(request.Namespace, request.Spec.Issuer)
+func (c *Controller) getCACertAndKey(namespace, name string) (*x509.Certificate, *rsa.PrivateKey, error) {
+	caSecret, err := c.readCaSecret(namespace, name)
 	if err != nil {
 		return nil, nil, err
 	}
-	caCert, err := DecodeCertificate(caSecret.Data["tls.crt"])
+	caCertData, ok := caSecret.Data["tls.crt"]
+	if !ok || len(caCertData) == 0 {
+		return nil, nil, fmt.Errorf("invalid CA %s/%s - missing tls.crt", namespace, name)
+	}
+	caCert, err := DecodeCertificate(caCertData)
 	if err != nil {
 		return nil, nil, err
 	}
-	caKey, err := DecodePrivateKey(caSecret.Data["tls.key"])
+	caKeyData, ok := caSecret.Data["tls.key"]
+	if !ok || len(caKeyData) == 0 {
+		return nil, nil, fmt.Errorf("invalid CA %s/%s - missing tls.key", namespace, name)
+	}
+	caKey, err := DecodePrivateKey(caKeyData)
 	if err != nil {
 		return nil, nil, err
 	}
